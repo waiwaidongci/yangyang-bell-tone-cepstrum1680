@@ -53,6 +53,25 @@ curl --fail http://127.0.0.1:18323/api/auth/login \
 
 样例采用 3 款、9 件参考和 42 件复制件的合成信号。比对同一段乘正增益前后的非零倒谱系数，对照弱信号退回值，再核对整参考件隔离和同一件不会占用两次复听。
 
+## 削顶补报、重算放行与出库召回
+
+一批铃放行后才发现录音削顶时，按下面的口径处理（全部接口挂在已审批通过的运行上，任何已登录角色均可回读；写动作沿用工作流令牌）：
+
+1. **补报失效**：`POST /api/runs/{run_id}/clipping-reports` 提交 `{window_ids, note?}`，`window_ids` 是涉事的 32 点短窗（观测行 `id`）。补报在该 run 内取得共享单调序号；系统派生涉事整件，并标出哪些款型的参考中心拟合窗命中了失效集（`tainted_profiles`）。未知窗返回 `422 unknown_window`，未审批运行返回 `409 release_not_approved`。
+2. **剩余录音重算倒谱**：`POST /api/runs/{run_id}/clipping-recompute` 按**当时已生效的全部补报**取失效窗并集，把这些短窗剔除后用同一实倒谱口径重算：被污染的参考中心用剩余参考录音重新拟合，并在 `centers[profile]` 中回读每个中心实际使用的窗 id、参考铃与整件留出铃。批次仍按原门槛 `reference_holdout_accuracy >= 0.85` 判定 `gate.passed`。
+3. **整件出库分流**：重算结果 `bells` 逐件给出 `judgment`（`normal`/`pending_relisten`）、`clean_window_ids`、`used_window_ids` 与 `outbound_eligible`。只有**批次仍过原门槛、该铃仍有干净短窗、判音仍正常**的复制铃可出库；其余在 `waiting_bells` 中给出原因码：`batch_gate_not_met`、`no_clean_window`、`no_usable_cepstrum`、`judgment_pending_relisten`，等补录。
+4. **出库确认与并发次序**：`POST /api/runs/{run_id}/outbound-confirmations` 提交 `{bell_ids, note?}`。补报与出库确认在每个 run 的事务咨询锁内分配**同一个单调序号**（`workflow_counters`），序号顺序即各动作事务办成（提交）的先后：
+   - 确认之前没有任何生效补报（序号早于全部补报）：该批铃按 `basis="original"` 出库，凭证快照保留**原判音依据**与当时使用的全部录音，后续重算不改写凭证；
+   - 确认时已有补报：按全部已生效补报重算，只有符合第 3 条的铃落 `basis="recomputed"` 凭证事件，不合格的铃进入响应的 `waiting`，不生成出库事件。
+   响应含 `sequence`、`basis`、`report_watermark`、`confirmed[]`（每件带 `used_window_ids` 与判定快照）和 `waiting[]`。
+5. **补录复判与召回**：`POST /api/runs/{run_id}/supplementary-recordings` 提交 `{bell, profile?, rows:[Observation...], note?}`（补录短窗形状与导入观测一致，id 不得与本工作流已有录音重复）。系统用当前干净参考中心对补录帧复判；若该铃有在途出库凭证且原判为 `normal`、复判转为 `pending_relisten`，同一事务内生成 `recalls` 记录并把出库事件置为 `recalled`；持续正常或本就未出库的铃不召回。
+6. **回读溯源**：
+   - `GET /api/runs/{run_id}/clipping` 返回补报、重算快照、确认单、出库事件、补录、复判、召回以及按序号合并的 `ordering` 时间线；
+   - `GET /api/runs/{run_id}/clipping/bells/{bell}` 返回单件铃的全部短窗（是否削顶特征、被哪些补报序号失效）、每次出库凭证的 `basis`/`status`/`used_window_ids`、补录复判与召回的 `used_window_ids`，即每件放行或召回实际用了哪些录音。
+   - 同义别名路径：`/clipping/reports`、`/clipping/recompute`、`/outbound`、`/re-recordings`、`/recall`、`/clipping/ledger`。`GET /api/workflow` 的 `clipping_workflow` 列出全部规则与路由。
+
+领域规则（削顶识别、失效并集、中心溯源、整件分类、召回转换、时间线）在 `backend/src/domain/clipping.py` 中为无数据库依赖的纯函数；`backend/tests/` 含 14 项领域测试与 3 项 PostgreSQL 服务层/并发测试（无库时自动跳过），在 `backend/` 下用 `python -m pytest tests/` 运行。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -100,10 +119,11 @@ curl --fail http://127.0.0.1:18323/api/auth/login \
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
-- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
+- `backend/src/domain/` 定义观测、算法、复核门槛、样本与削顶补报重算/出库/召回规则（`clipping.py`）。
+- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询；削顶工作流见 `routes/clipping.py`、`schemas/clipping.py`、`services/clipping.py`、`models/clipping.py` 与 `migrations/002_clipping_workflow.sql`。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
+- `backend/tests/` 为削顶工作流的领域与服务层测试：`python -m pytest tests/`（服务层测试需要可达的 PostgreSQL，否则自动跳过）。
 
 本地开发使用 Python 3.11.2，容器构建时验证补丁版本。安装 `backend/requirements.txt` 并设置 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET` 后，在 `backend/` 执行 `uvicorn src.app:app` 及 `python -m src.worker`。也可以直接通过 Compose 验证完整工作流。
 

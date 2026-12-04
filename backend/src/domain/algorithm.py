@@ -9,6 +9,13 @@ from src.domain.signal_frame import SIGNAL_FLOOR, SAMPLE_RATE, transform
 def evaluate(rows, params):
     if {row["reading_kind"] for row in rows} - {"reference", "replica"}:
         raise ValueError("Strike records must be references or replicas.")
+    excluded = set(getattr(params, "excluded_window_ids", ()) or ())
+    if excluded:
+        known = {row["id"] for row in rows}
+        unknown = sorted(excluded - known)
+        if unknown:
+            raise ValueError(f"Excluded window ids are not in the batch: {unknown[:5]}.")
+        rows = [row for row in rows if row["id"] not in excluded]
     references = defaultdict(list)
     features = {}
     for row in rows:
@@ -57,6 +64,7 @@ def evaluate(rows, params):
         "metrics": {"reference_holdout_accuracy": round(correct / len(held_out), 8)},
         "diagnostics": {"holdout_strikes": len(held_out), "sample_rate_hz": SAMPLE_RATE,
                         "cepstral_terms": params.cepstral_terms, "minimum_rms": SIGNAL_FLOOR,
+                        "excluded_window_ids": sorted(excluded),
                         "style_centers": {key: value.round(8).tolist() for key, value in centers.items()}},
         "records": records,
     }
